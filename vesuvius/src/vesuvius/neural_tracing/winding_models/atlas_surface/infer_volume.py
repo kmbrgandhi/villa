@@ -963,6 +963,10 @@ def _stage1_worker(
             q_half_res=q_half_res,
             emit_tifxyz=emit_tifxyz,
         )
+        if cfg.get("low_memory"):
+            from vesuvius.neural_tracing.winding_models.atlas_surface.low_memory import release_memory
+
+            release_memory(device)
         band_u8_b = preds["band_u8"]
         band_96_u8_b = preds["band_96_u8"]
         fg_96_b = preds["fg_96"]
@@ -2215,11 +2219,13 @@ def run_volume_inference(
                 "and the signs and offsets in phase_sync.json belong to the tiles of an earlier run. To compute them again, "
                 "leave out --reuse-stage2-sync. To use the tiles of the earlier run, add --resume-from-stage2."
             )
-        if any(g is not None for g in gpus or ()) and not torch.cuda.is_available():
+        if any(g not in (None, "mps") for g in gpus or ()) and not torch.cuda.is_available():
             raise ValueError(
                 f"--low-memory: CUDA isn't available, so the run can't use GPU {gpus[0]}. To run on the processor, add "
-                "--gpus cpu."
+                "--gpus cpu. To run on Apple Silicon, add --gpus mps."
             )
+        if "mps" in (gpus or ()) and not torch.backends.mps.is_available():
+            raise ValueError("--low-memory: this computer or this PyTorch has no Apple GPU support. Add --gpus cpu.")
 
     t_all = time.time()
     out_p = Path(out_dir)
@@ -2292,7 +2298,12 @@ def run_volume_inference(
         if low_memory:
             print("[low memory] resume_from_stage2 doesn't run the model, so the option saves no memory", flush=True)
     elif low_memory:
-        from vesuvius.neural_tracing.winding_models.atlas_surface.low_memory import enable_low_memory, free_models
+        from vesuvius.neural_tracing.winding_models.atlas_surface.low_memory import (
+            enable_low_memory,
+            free_models,
+            prepare_allocator,
+            release_memory,
+        )
 
         if model_override is not None:
             raise ValueError("low_memory works with `ckpt`, not with `model_override`")
@@ -2311,7 +2322,8 @@ def run_volume_inference(
         )
         # Load and check the model before the output group is created, because `overwrite` replaces the old output.
         first = gpus[0] if gpus else (0 if torch.cuda.is_available() else None)
-        device = torch.device("cpu" if first is None else f"cuda:{int(first)}")
+        device = torch.device("cpu" if first is None else "mps" if first == "mps" else f"cuda:{int(first)}")
+        prepare_allocator(device)
         low_memory_model, _ = load_atlas_checkpoint(
             ckpt,
             device,
@@ -2463,6 +2475,7 @@ def run_volume_inference(
             if low_memory:  # free the model before stages 2 and 3
                 low_memory_model = None
                 free_models()
+                release_memory(device)
         else:
             ctx = mp.get_context("spawn")
             with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as ex:
@@ -2622,7 +2635,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--use-raw-model", action="store_true", help="Use raw model weights instead of EMA")
     p.add_argument("--vit-attention-mode", default=None, help="Override vit_attention_mode from checkpoint cfg")
     p.add_argument("--ct-norm", default=None, choices=CT_NORM_MODES, help="Override vc_reader CT normalization mode from checkpoint cfg")
-    p.add_argument("--low-memory", action="store_true", help="Lower the memory peak of the model for each tile. Slower, for small boxes, and not tested on CUDA. The output differs slightly. Uses batch size 1. See 'Small computers' in configs/README.md. Without a CUDA GPU, add --gpus cpu")
+    p.add_argument("--low-memory", action="store_true", help="Lower the memory peak of the model for each tile. Slower, for small boxes, and not tested on CUDA. The output differs slightly. Uses batch size 1. See 'Small computers' in configs/README.md. Without a CUDA GPU, add --gpus cpu, or --gpus mps on Apple Silicon")
     p.add_argument("--no-tifxyz", action="store_true", help="Skip per-cube tifxyz extraction")
     p.add_argument("--tifxyz-step", type=int, default=2, help="Voxel spacing for tifxyz contour grids (scale=1/step)")
     p.add_argument("--tifxyz-min-band", type=float, default=0.25, help="Minimum mean band prob to emit a tifxyz surface")

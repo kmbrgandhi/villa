@@ -51,6 +51,8 @@ class Limits:
     # Input of one 2-D convolution. One plane of 64 channels at 192^2 fits. The unfolded copy is 9 times as large.
     conv_bytes: int = 10 << 20
     norm_bytes: int = 16 << 20  # input of one channel norm, which makes four temporary copies
+    # Freed buffers that the MPS allocator can keep and use again. Without a limit, a tile of 192^3 needs over 2.4 GB.
+    mps_spare_bytes: int = 128 << 20
 
 
 LIMITS = Limits()
@@ -72,6 +74,7 @@ CHECK_TOLERANCE = 0.01  # band probability, Q, and phase in turns
 # Under `bfloat16` autocast, both paths differ from the `float32` result. The slabs can differ by this many times the
 # largest difference of the usual path, and always by `CHECK_TOLERANCE`. Chosen, not derived, and not tested on CUDA.
 BFLOAT16_FACTOR = 3
+MPS_KEY = "mps_large_alloc_threshold_mb"
 
 
 def check_supported(vit_attention_mode: str, decoder_96_only: bool) -> None:
@@ -81,6 +84,40 @@ def check_supported(vit_attention_mode: str, decoder_96_only: bool) -> None:
             f"this model has decoder_96_only={decoder_96_only}, vit_attention_mode={vit_attention_mode!r}. "
             "Run without --low-memory."
         )
+
+
+def prepare_allocator(device: torch.device) -> None:
+    """On MPS, give each buffer of 10 MB or more its own heap. Call this before the model moves to the device.
+
+    By default, PyTorch packs buffers in heaps of 1 GiB that stay allocated while one buffer in them is alive. The key
+    has no public function, and was tested with PyTorch 2.16.0. Without it, the run needs much more memory.
+    """
+    if device.type != "mps":
+        return
+    try:
+        if torch.__version__ < "2.16.0a0":
+            raise RuntimeError("tested from PyTorch 2.16 on")
+        conf = torch._C._accelerator_getAllocatorSettings()
+        if MPS_KEY not in conf:  # each call replaces all settings, so pass the settings of the user again
+            torch._C._accelerator_setAllocatorSettings(",".join(filter(None, (conf, f"{MPS_KEY}:10"))))
+    except (AttributeError, RuntimeError, ValueError) as e:
+        print(f"[low memory] WARNING: PyTorch {torch.__version__} can't set {MPS_KEY} ({e}). The run continues, but one "
+              "tile of 192^3 can need more than 2.4 GB.", flush=True)
+
+
+def release_memory(device: torch.device) -> None:
+    """Return freed MPS buffers to macOS."""
+    if device.type == "mps":
+        torch.mps.empty_cache()
+
+
+def _sync(t: torch.Tensor) -> None:
+    """On MPS, wait for the queued work, because a buffer stays allocated until then. If many freed buffers have
+    collected, return them to macOS."""
+    if t.device.type == "mps":
+        torch.mps.synchronize()
+        if torch.mps.driver_allocated_memory() - torch.mps.current_allocated_memory() > LIMITS.mps_spare_bytes:
+            torch.mps.empty_cache()
 
 
 # --- Slabs. `get(a, b)` always means a function that gives the depth planes a to b of a feature map. ---
@@ -115,6 +152,7 @@ def _join(get, depth: int, step: int, dtype: torch.dtype | None = None) -> torch
             out = part.new_empty((*part.shape[:2], depth, *part.shape[3:]), dtype=dtype or part.dtype)
         out[:, :, a:b] = part
         del part
+        _sync(out)
     return out
 
 
@@ -134,6 +172,7 @@ def _by_part(f, x: torch.Tensor, n: int, dim: int) -> torch.Tensor:
     out = []
     for part in x.split(n, dim):
         out.append(f(part))
+        _sync(x)
     return _cat(out, dim)
 
 
@@ -412,7 +451,7 @@ def enable_low_memory(
         exact = _outputs(model, ct)
         rounded = None if autocast is None else _outputs(model, ct, autocast)
 
-    if device.type == "cpu" and sys.platform == "darwin":
+    if device.type == "mps" or (device.type == "cpu" and sys.platform == "darwin"):
         # On a Mac, PyTorch's own `Conv3d` makes a copy that is up to 27 times as large as its input.
         for m in model.modules():
             if isinstance(m, torch.nn.Conv3d) and m.kernel_size[0] > 1:

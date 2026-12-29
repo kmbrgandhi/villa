@@ -6,6 +6,7 @@ import gc
 import json
 import weakref
 from functools import partial
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -18,7 +19,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.test_infer_volume impo
 from vesuvius.neural_tracing.winding_models.triton_kernels import phasor_demod_pool_3d, trilinear_upsample_3d
 
 KEYS = ("band", "Q", "phi_96", "base_192", "base_96", "phasor_delta_96", "phi_192")
-TOLERANCE = {"cpu": 5e-5, "cuda": 1e-3}  # with the full-resolution map in `float32`
+TOLERANCE = {"cpu": 5e-5, "mps": 1e-3, "cuda": 1e-3}  # with the full-resolution map in `float32`
 # Chosen, not derived; set from the first run. `float16` rounds a stored value by at most 2**-11 of its size, and the
 # full-resolution map is rounded four times. How much of this reaches `band`, `Q`, and the phase depends on the weights
 # of the later layers, so the storage format alone gives no limit.
@@ -32,6 +33,8 @@ PHASE_TOLERANCE = 4 * FLOAT16_TOLERANCE
 def _device(name: str) -> str:
     if name == "cuda" and not torch.cuda.is_available():
         pytest.skip("needs CUDA")
+    if name == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("needs Apple MPS")
     return name
 
 
@@ -82,7 +85,7 @@ def small(monkeypatch):
     return low_memory.LIMITS
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", ["cpu", "mps", "cuda"])
 def test_matches_forward(device, small):
     device = _device(device)
     _compare(_model(device, pooled_phasor_grid=16), _ct(32, 32, 32, device=device), TOLERANCE[device])
@@ -438,6 +441,15 @@ def test_command_refuses_old_offsets_for_new_tiles(tmp_path, monkeypatch):
     run(reuse_stage2_sync=True, resume_from_stage2=True)
 
 
+def test_command_refuses_mps_without_an_apple_gpu(tmp_path, monkeypatch):
+    _without_a_model(monkeypatch)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+    zpath, *_ = _make_synthetic_zarr_volume(tmp_path, (32, 32, 32))
+    with pytest.raises(ValueError, match="no Apple GPU"):
+        _command(tmp_path, volume=str(zpath), ckpt="model.pt", low_memory=True)(gpus=["mps"])
+    assert not (tmp_path / "out").exists()
+
+
 def test_command_names_the_processor_without_cuda(tmp_path, monkeypatch):
     _without_a_model(monkeypatch)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
@@ -680,3 +692,95 @@ def test_command_merges_partial_tiles(shape, n_tiles, last, chunk_size, spilled,
     specs = infer_volume.build_tile_specs(shape, (0, 0, 0, *shape), side=32, stride=24, chunk_size=chunk_size)
     assert len(specs) == n_tiles and specs[-1].valid_shape_zyx == last
     _check_tiles(tmp_path, monkeypatch, shape, n_tiles, chunk_size, spilled)
+
+
+def test_allocator_option(monkeypatch, capsys):
+    calls, conf = [], [""]
+    monkeypatch.setattr(torch._C, "_accelerator_getAllocatorSettings", lambda: conf[0])
+    monkeypatch.setattr(torch._C, "_accelerator_setAllocatorSettings", calls.append)
+    monkeypatch.setattr(torch, "__version__", torch.torch_version.TorchVersion("2.16.0a0+git"))
+    for device in ("cpu", "cuda"):
+        low_memory.prepare_allocator(torch.device(device))
+    assert not calls  # a CUDA build rejects the key
+    low_memory.prepare_allocator(torch.device("mps"))
+    conf[0] = "max_split_size_mb:64"
+    low_memory.prepare_allocator(torch.device("mps"))
+    assert calls == ["mps_large_alloc_threshold_mb:10", "max_split_size_mb:64,mps_large_alloc_threshold_mb:10"]
+    conf[0] = "mps_large_alloc_threshold_mb:20"
+    low_memory.prepare_allocator(torch.device("mps"))
+    assert len(calls) == 2  # the value of the user stays
+    conf[0] = ""
+    assert "WARNING" not in capsys.readouterr().out
+
+    def reject(settings):
+        raise ValueError("Unrecognized key")
+
+    monkeypatch.setattr(torch._C, "_accelerator_setAllocatorSettings", reject)
+    low_memory.prepare_allocator(torch.device("mps"))
+    assert "Unrecognized key" in capsys.readouterr().out
+    monkeypatch.setattr(torch, "__version__", torch.torch_version.TorchVersion("2.15.1"))
+    low_memory.prepare_allocator(torch.device("mps"))
+    assert "from PyTorch 2.16" in capsys.readouterr().out
+
+
+def test_mps_memory_is_returned(monkeypatch):
+    """Without an Apple GPU: when the code waits, and when it returns buffers to macOS."""
+    calls, spare = [], 128 << 20  # with a much larger limit, a tile of 192^3 needs over 2.4 GB
+    monkeypatch.setattr(torch.mps, "synchronize", lambda: calls.append("wait"))
+    monkeypatch.setattr(torch.mps, "empty_cache", lambda: calls.append("return"))
+    monkeypatch.setattr(torch.mps, "current_allocated_memory", lambda: 1000)
+    for freed, want in ((spare, ["wait"]), (spare + 1, ["wait", "return"])):
+        monkeypatch.setattr(torch.mps, "driver_allocated_memory", lambda n=freed: 1000 + n)
+        low_memory._sync(SimpleNamespace(device=torch.device("mps")))
+        assert calls == want
+        calls.clear()
+    low_memory.release_memory(torch.device("mps"))
+    assert calls == ["return"]
+    for device in ("cpu", "cuda"):
+        low_memory._sync(SimpleNamespace(device=torch.device(device)))
+        low_memory.release_memory(torch.device(device))
+    assert calls == ["return"]
+
+
+def test_waits_after_each_part(monkeypatch):
+    """Without the wait in `_join`, a tile of 192^3 on MPS needs over 2.4 GB."""
+    calls, x = [], torch.rand(1, 2, 7, 4, 4)
+    monkeypatch.setattr(low_memory, "_sync", calls.append)
+    assert low_memory._join(low_memory._planes(x), 7, 2).equal(x) and len(calls) == 4
+    assert low_memory._by_part(lambda part: part, x, 3, 2).equal(x) and len(calls) == 7
+
+
+def test_replaces_conv3d_on_mps():
+    model = _low(_model(_device("mps"), pooled_phasor_grid=16))
+    convs = [m for m in model.modules() if isinstance(m, torch.nn.Conv3d) and m.kernel_size[0] > 1]
+    assert convs and all("forward" in vars(m) for m in convs)  # PyTorch's own form makes a large copy
+
+
+def test_command_uses_the_option_on_mps(tmp_path, monkeypatch, capsys):
+    """The allocator is prepared before the model moves to the device, and each step returns its memory."""
+    _device("mps")
+
+    def log(name, real, *args, **kwargs):
+        out = real(*args, **kwargs)
+        steps.append((name, next(args[0].parameters()).device.type if name == "enable_low_memory" else None))
+        return out
+
+    zpath, *_ = _make_synthetic_zarr_volume(tmp_path, (32, 32, 32))
+    ckpt, steps = tmp_path / "model.pt", []
+    torch.save({"cfg": {"ct_norm": "zscore_nonzero"}, "model": _model().state_dict()}, ckpt)
+    for module, name in (
+        (low_memory, "prepare_allocator"), (infer_volume, "load_atlas_checkpoint"), (low_memory, "enable_low_memory"),
+        (infer_volume, "predict_tile_batch"), (low_memory, "release_memory"),
+    ):
+        real = getattr(module, name)
+        monkeypatch.setattr(module, name, partial(log, name, real))
+    summary = infer_volume.run_volume_inference(
+        volume=str(zpath), out_dir=tmp_path / "out", ckpt=ckpt, volume_scale=0, side=32, overlap=8, chunk_size=32,
+        gpus=["mps"], batch_size=1, emit_tifxyz=False, overwrite=True, low_memory=True,
+    )
+    assert [name for name, _ in steps] == [
+        "prepare_allocator", "load_atlas_checkpoint", "enable_low_memory", "predict_tile_batch",
+        "release_memory", "release_memory",  # after the tile, then after the model
+    ]
+    assert dict(steps)["enable_low_memory"] == "mps"
+    assert summary["stage1"][0]["inferred"] == 1 and "self-check on 32^3" in capsys.readouterr().out
